@@ -34,9 +34,11 @@ class PdrEngine(context: Context) : SensorEventListener {
     private val linSensor = sm.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
 
     @Volatile var strideM: Float = 0.65f
-    @Volatile var magThreshold: Float = 4f
-    @Volatile var toneLocked: Boolean = false
+    @Volatile var magThreshold: Float = 3f
     @Volatile var standoffM: Float = 0.45f
+    @Volatile var toneLocked: Boolean = false
+    @Volatile var toneCrest: Float = 0f
+    @Volatile var toneHz: Float = 0f
 
     @Volatile var wallPoly: WallPoly? = null
         private set
@@ -49,6 +51,8 @@ class PdrEngine(context: Context) : SensorEventListener {
     var closureGapM = 0f
         private set
     var outlineReason = ""
+        private set
+    var orthoApplied = false
         private set
 
     var posX = 0f
@@ -87,32 +91,40 @@ class PdrEngine(context: Context) : SensorEventListener {
 
     private var headingRad = 0f
     private var geoOffsetRad = 0f
-    private var baseMag = Float.NaN
+    private var baseX = Float.NaN
+    private var baseY = Float.NaN
+    private var baseZ = Float.NaN
     private var magPrev = Float.NaN
     private var devSince = 0L
-    private var acSince = 0L
     private var lastMarkMag = 0L
-    private var lastMarkTone = 0L
     private var linMax = -1e9f
     private var linMin = 1e9f
     private var strideSum = 0f
     private var strideN = 0
     private var lastGrip = 0
 
+    private var toneWasLocked = false
+    private var toneBestCrest = 0f
+    private var toneBestX = 0f
+    private var toneBestY = 0f
+    private var toneBestHz = 0f
+
     fun start() {
         stop()
         posX = 0f; posY = 0f; steps = 0
         headingRad = 0f; headingDeg = 0f; fusedHeadingDeg = 0f
         geoOffsetRad = 0f
-        baseMag = Float.NaN; magPrev = Float.NaN
-        devSince = 0L; acSince = 0L
-        lastMarkMag = 0L; lastMarkTone = 0L
+        baseX = Float.NaN; baseY = Float.NaN; baseZ = Float.NaN
+        magPrev = Float.NaN
+        devSince = 0L; lastMarkMag = 0L
         linMax = -1e9f; linMin = 1e9f
         strideSum = 0f; strideN = 0; strideAvg = strideM
         gripClass = 0; lastGrip = 0; gripChanges = 0
         acVar = 0f
-        closureApplied = false; closureGapM = 0f; outlineReason = ""
+        closureApplied = false; closureGapM = 0f; outlineReason = ""; orthoApplied = false
         wallPoly = null; magLines = emptyList(); clusters = emptyList()
+        toneWasLocked = false; toneBestCrest = 0f; toneBestHz = 0f
+        toneBestX = 0f; toneBestY = 0f
         stepEvents = 0; rotEvents = 0; geoEvents = 0; magEvents = 0
         synchronized(path) { path.clear(); path.add(Pair(0f, 0f)) }
         synchronized(marks) { marks.clear() }
@@ -126,6 +138,7 @@ class PdrEngine(context: Context) : SensorEventListener {
     }
 
     fun stop() {
+        flushTone()
         analyze()
         try { sm.unregisterListener(this) } catch (e: Exception) {}
     }
@@ -158,7 +171,7 @@ class PdrEngine(context: Context) : SensorEventListener {
     private fun updateRelative(v: FloatArray) {
         if (v.size < 4) return
         val h = projectHeading(v[0], v[1], v[2], v[3])
-        headingRad += 0.25f * wrap(h - headingRad)
+        headingRad += 0.35f * wrap(h - headingRad)
         headingRad = wrap(headingRad)
         headingDeg = toDeg(headingRad)
         fusedHeadingDeg = toDeg(headingRad + geoOffsetRad)
@@ -213,29 +226,52 @@ class PdrEngine(context: Context) : SensorEventListener {
         val cz = v[2] - v[5]
         val m = sqrt(cx * cx + cy * cy + cz * cz)
 
-        if (baseMag.isNaN()) baseMag = m else baseMag += 0.002f * (m - baseMag)
-        val dev = m - baseMag
+        // Векторный базлайн: ловим и поворот поля, а не только длину
+        if (baseX.isNaN()) {
+            baseX = cx; baseY = cy; baseZ = cz
+        } else {
+            val a = 0.0005f
+            baseX += a * (cx - baseX)
+            baseY += a * (cy - baseY)
+            baseZ += a * (cz - baseZ)
+        }
+        val dx = cx - baseX
+        val dy = cy - baseY
+        val dz = cz - baseZ
+        val dev = sqrt(dx * dx + dy * dy + dz * dz)
         magDev = dev
 
         if (!magPrev.isNaN()) {
-            val d = m - magPrev
-            acVar = 0.95f * acVar + 0.05f * d * d
+            val dd = m - magPrev
+            acVar = 0.95f * acVar + 0.05f * dd * dd
         }
         magPrev = m
 
+        // Тоновая метка ставится в точку максимального crest
+        if (toneLocked) {
+            if (toneCrest > toneBestCrest) {
+                toneBestCrest = toneCrest
+                toneBestX = posX
+                toneBestY = posY
+                toneBestHz = toneHz
+            }
+            toneWasLocked = true
+        } else if (toneWasLocked) {
+            flushTone()
+        }
+
         val now = System.currentTimeMillis()
         val acHot = acVar > 0.35f
-        acSince = if (acHot) { if (acSince == 0L) now else acSince } else 0L
 
-        if (abs(dev) > magThreshold) {
+        if (dev > magThreshold) {
             if (devSince == 0L) {
                 devSince = now
             } else if (now - devSince > 250L && now - lastMarkMag > 1500L) {
                 var conf = 1
                 if (toneLocked) conf++
                 if (acHot) conf++
-                if (abs(dev) > 2f * magThreshold) conf++
-                addMark(MapMark.MAG, abs(dev), conf)
+                if (dev > 2f * magThreshold) conf++
+                addMarkAt(MapMark.MAG, dev, conf, posX, posY)
                 lastMarkMag = now
                 devSince = now
             }
@@ -244,18 +280,22 @@ class PdrEngine(context: Context) : SensorEventListener {
         }
     }
 
-    fun noteTone(khz: Float) {
-        val now = System.currentTimeMillis()
-        if (now - lastMarkTone > 2000L) {
+    private fun flushTone() {
+        if (toneWasLocked && toneBestCrest >= 10f) {
             var conf = 2
-            if (abs(magDev) > magThreshold) conf++
-            addMark(MapMark.TONE, khz, conf)
-            lastMarkTone = now
+            if (magDev > magThreshold) conf++
+            if (toneBestCrest > 20f) conf++
+            addMarkAt(MapMark.TONE, toneBestHz, conf, toneBestX, toneBestY)
         }
+        toneWasLocked = false
+        toneBestCrest = 0f
+        toneBestHz = 0f
+        toneBestX = posX
+        toneBestY = posY
     }
 
-    private fun addMark(kind: Int, value: Float, conf: Int) {
-        synchronized(marks) { marks.add(MapMark(posX, posY, kind, value, System.currentTimeMillis(), conf)) }
+    private fun addMarkAt(kind: Int, value: Float, conf: Int, x: Float, y: Float) {
+        synchronized(marks) { marks.add(MapMark(x, y, kind, value, System.currentTimeMillis(), conf)) }
     }
 
     // ================= АНАЛИЗ ФОРМЫ =================
@@ -286,8 +326,75 @@ class PdrEngine(context: Context) : SensorEventListener {
         return out
     }
 
+    private fun cleanPoly(pts: List<Pair<Float, Float>>): ArrayList<Pair<Float, Float>> {
+        val out = ArrayList<Pair<Float, Float>>()
+        for (p in pts) {
+            if (out.isEmpty()) {
+                out.add(p)
+                continue
+            }
+            val last = out[out.size - 1]
+            if (hypot(p.first - last.first, p.second - last.second) < 0.6f) {
+                out[out.size - 1] = Pair((last.first + p.first) / 2f, (last.second + p.second) / 2f)
+            } else {
+                out.add(p)
+            }
+        }
+        if (out.size >= 3) {
+            val a = out[0]
+            val b = out[out.size - 1]
+            if (hypot(a.first - b.first, a.second - b.second) < 0.6f) {
+                out[0] = Pair((a.first + b.first) / 2f, (a.second + b.second) / 2f)
+                out.removeAt(out.size - 1)
+            }
+        }
+        return out
+    }
+
+    private fun orthoSnap(pts: List<Pair<Float, Float>>): ArrayList<Pair<Float, Float>> {
+        val n = pts.size
+        if (n < 4 || n > 6) return ArrayList(pts)
+        var sx = 0.0
+        var sy = 0.0
+        var wsum = 0.0
+        val lens = FloatArray(n)
+        val angs = DoubleArray(n)
+        for (i in 0 until n) {
+            val a = pts[i]
+            val b = pts[(i + 1) % n]
+            val dx = (b.first - a.first).toDouble()
+            val dy = (b.second - a.second).toDouble()
+            val l = hypot(dx, dy)
+            lens[i] = l.toFloat()
+            val ang = atan2(dy, dx)
+            angs[i] = ang
+            sx += l * cos(4.0 * ang)
+            sy += l * sin(4.0 * ang)
+            wsum += l
+        }
+        if (wsum <= 0.0) return ArrayList(pts)
+        val conc = hypot(sx, sy) / wsum
+        if (conc < 0.55) return ArrayList(pts)
+        val base = atan2(sy, sx) / 4.0
+        val half = Math.PI / 2.0
+        val out = ArrayList<Pair<Float, Float>>()
+        var cx = pts[0].first
+        var cy = pts[0].second
+        out.add(Pair(cx, cy))
+        for (i in 0 until n - 1) {
+            val k = Math.round((angs[i] - base) / half).toInt()
+            val a = base + k * half
+            cx += (lens[i] * cos(a)).toFloat()
+            cy += (lens[i] * sin(a)).toFloat()
+            out.add(Pair(cx, cy))
+        }
+        orthoApplied = true
+        return out
+    }
+
     private fun analyze() {
         try {
+            orthoApplied = false
             val raw = snapshotPath()
             if (raw.size < 8) {
                 wallPoly = null
@@ -316,7 +423,6 @@ class PdrEngine(context: Context) : SensorEventListener {
                 closureApplied = true
             }
 
-            // Ворота контура: только замкнутый обход или длинный путь
             val canOutline = closureApplied || len >= 15f
             if (!canOutline) {
                 wallPoly = null
@@ -360,9 +466,16 @@ class PdrEngine(context: Context) : SensorEventListener {
                 if (canOutline && poly.size < 3) outlineReason = "КОНТУР: МАЛО УГЛОВ · ИДИ РОВНЕЕ ВДОЛЬ СТЕН"
                 wallPoly = null
             } else {
-                val off = offsetAndSnap(poly, standoffM, lines)
-                wallPoly = WallPoly(off, closureApplied)
-                outlineReason = ""
+                var off = offsetAndSnap(poly, standoffM, lines)
+                off = cleanPoly(off)
+                if (off.size >= 3) {
+                    off = orthoSnap(off)
+                    wallPoly = WallPoly(off, closureApplied)
+                    outlineReason = ""
+                } else {
+                    wallPoly = null
+                    outlineReason = "КОНТУР: МАЛО УГЛОВ ПОСЛЕ ЧИСТКИ"
+                }
             }
             magLines = lines
             clusters = clusterRest(mks, lines)
@@ -535,6 +648,8 @@ class PdrEngine(context: Context) : SensorEventListener {
         sb.appendLine("Курс: относит " + headingDeg.toInt() + "° · абсолют " + fusedHeadingDeg.toInt() + "°")
         sb.appendLine("Хват: " + gripName(gripClass) + " · смен: " + gripChanges +
                 " · AC-вариация: " + String.format(java.util.Locale.US, "%.3f", acVar))
+        sb.appendLine("Магнит: векторное отклонение " + String.format(java.util.Locale.US, "%.2f", magDev) +
+                " мкТл · порог " + String.format(java.util.Locale.US, "%.1f", magThreshold))
         sb.appendLine("Замыкание: " + (if (closureApplied) "ПРИМЕНЕНО" else "нет") +
                 " · невязка " + String.format(java.util.Locale.US, "%.2f", closureGapM) + " м")
         if (outlineReason.isNotEmpty()) sb.appendLine(outlineReason)
@@ -542,11 +657,16 @@ class PdrEngine(context: Context) : SensorEventListener {
         if (wp == null) {
             sb.appendLine("Контур: не построено")
         } else {
-            sb.appendLine("Контур стен: " + wp.pts.size + " угла, вынос " +
-                    String.format(java.util.Locale.US, "%.2f", standoffM) + " м")
-            for (p in wp.pts) {
-                sb.appendLine("   угол x=" + String.format(java.util.Locale.US, "%.2f", p.first) +
-                        " y=" + String.format(java.util.Locale.US, "%.2f", p.second))
+            sb.appendLine("Контур стен: " + wp.pts.size + " угла · вынос " +
+                    String.format(java.util.Locale.US, "%.2f", standoffM) + " м · ортогонализация " +
+                    (if (orthoApplied) "ДА" else "нет"))
+            for (i in wp.pts.indices) {
+                val a = wp.pts[i]
+                val b = wp.pts[(i + 1) % wp.pts.size]
+                val l = hypot(b.first - a.first, b.second - a.second)
+                sb.appendLine("   угол x=" + String.format(java.util.Locale.US, "%.2f", a.first) +
+                        " y=" + String.format(java.util.Locale.US, "%.2f", a.second) +
+                        " · сторона " + String.format(java.util.Locale.US, "%.2f", l) + " м")
             }
         }
         sb.appendLine("Магнитных прямых: " + magLines.size)
