@@ -32,7 +32,6 @@ class RoomMapActivity : AppCompatActivity() {
     private val probe = UltrasoundProbe()
     private var tick: Job? = null
     private var running = false
-    private var prevTone = false
     private var checkStepsJob: Job? = null
 
     companion object {
@@ -52,7 +51,7 @@ class RoomMapActivity : AppCompatActivity() {
         b.sbStride.max = 60
         b.sbStride.progress = 25
         b.sbThr.max = 60
-        b.sbThr.progress = 20
+        b.sbThr.progress = 10
 
         wire(b.sbStride) { pdr.strideM = 0.40f + it * 0.01f; syncLabels() }
         wire(b.sbThr) { pdr.magThreshold = 2f + it * 0.1f; syncLabels() }
@@ -127,7 +126,6 @@ class RoomMapActivity : AppCompatActivity() {
     private fun startAll() {
         pdr.start()
         probe.start()
-        prevTone = false
         running = true
         b.btnToggle.text = "СТОП"
         b.btnToggle.setTextColor(Color.parseColor("#FF3B30"))
@@ -176,10 +174,9 @@ class RoomMapActivity : AppCompatActivity() {
         val f = probe.latest
         val tone = f?.isTone == true
         pdr.toneLocked = tone
-        if (tone && !prevTone) pdr.noteTone((f?.peakHz ?: 0f) / 1000f)
-        prevTone = tone
+        pdr.toneCrest = f?.crestDb ?: 0f
+        pdr.toneHz = (f?.peakHz ?: 0f) / 1000f
 
-        // Живой статус: как только пошли шаги, предупреждение гаснет
         if (running && pdr.steps > 0) {
             val wp = pdr.wallPoly
             if (wp != null) {
@@ -194,7 +191,7 @@ class RoomMapActivity : AppCompatActivity() {
 
         b.tvSteps.text = "шаги " + pdr.steps
         b.tvHead.text = "курс " + pdr.headingDeg.toInt() + "°"
-        b.tvMag.text = "маг " + String.format(Locale.US, "%+.1f", pdr.magDev)
+        b.tvMag.text = "маг " + String.format(Locale.US, "%.1f", pdr.magDev)
         b.tvTone.text = if (tone) "тон " + String.format(Locale.US, "%.1f", (f?.peakHz ?: 0f) / 1000f) else "тон —"
         b.tvTone.setTextColor(Color.parseColor(if (tone) "#FFB020" else "#7CFF3D"))
         b.mapView.invalidate()
