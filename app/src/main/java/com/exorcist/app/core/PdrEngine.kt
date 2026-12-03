@@ -9,10 +9,11 @@ import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-class MapMark(val x: Float, val y: Float, val kind: Int, val value: Float, val tMs: Long, val conf: Int = 1) {
+class MapMark(val x: Float, val y: Float, val kind: Int, var value: Float, val tMs: Long, var conf: Int = 1) {
     companion object {
         const val MAG = 0
         const val TONE = 1
@@ -226,7 +227,6 @@ class PdrEngine(context: Context) : SensorEventListener {
         val cz = v[2] - v[5]
         val m = sqrt(cx * cx + cy * cy + cz * cz)
 
-        // Векторный базлайн: ловим и поворот поля, а не только длину
         if (baseX.isNaN()) {
             baseX = cx; baseY = cy; baseZ = cz
         } else {
@@ -247,7 +247,6 @@ class PdrEngine(context: Context) : SensorEventListener {
         }
         magPrev = m
 
-        // Тоновая метка ставится в точку максимального crest
         if (toneLocked) {
             if (toneCrest > toneBestCrest) {
                 toneBestCrest = toneCrest
@@ -294,8 +293,18 @@ class PdrEngine(context: Context) : SensorEventListener {
         toneBestY = posY
     }
 
+    // Близкие метки одного типа сливаются: в точке остаётся максимум силы и уверенности
     private fun addMarkAt(kind: Int, value: Float, conf: Int, x: Float, y: Float) {
-        synchronized(marks) { marks.add(MapMark(x, y, kind, value, System.currentTimeMillis(), conf)) }
+        synchronized(marks) {
+            for (m in marks) {
+                if (m.kind == kind && hypot(m.x - x, m.y - y) < 0.3f) {
+                    if (value > m.value) m.value = value
+                    if (conf > m.conf) m.conf = conf
+                    return
+                }
+            }
+            marks.add(MapMark(x, y, kind, value, System.currentTimeMillis(), conf))
+        }
     }
 
     // ================= АНАЛИЗ ФОРМЫ =================
@@ -323,6 +332,25 @@ class PdrEngine(context: Context) : SensorEventListener {
     private fun snapshotPath(): ArrayList<Pair<Float, Float>> {
         val out = ArrayList<Pair<Float, Float>>()
         synchronized(path) { out.addAll(path) }
+        return out
+    }
+
+    private fun dedupePts(pts: List<Pair<Float, Float>>): ArrayList<Pair<Float, Float>> {
+        val out = ArrayList<Pair<Float, Float>>()
+        val cnt = ArrayList<Int>()
+        for (p in pts) {
+            var idx = -1
+            for (k in out.indices) {
+                if (hypot(p.first - out[k].first, p.second - out[k].second) < 0.3f) { idx = k; break }
+            }
+            if (idx < 0) {
+                out.add(p); cnt.add(1)
+            } else {
+                val n = cnt[idx]
+                out[idx] = Pair((out[idx].first * n + p.first) / (n + 1), (out[idx].second * n + p.second) / (n + 1))
+                cnt[idx] = n + 1
+            }
+        }
         return out
     }
 
@@ -410,8 +438,10 @@ class PdrEngine(context: Context) : SensorEventListener {
             closureGapM = gap
 
             var pts = raw
-            closureApplied = false
-            if (len > 5f && gap > 0.05f && gap < 0.25f * len) {
+            // Замыкание по относительной невязке: маленький, но сомкнутый обход тоже контур
+            val closeTol = max(0.4f, 0.15f * len)
+            closureApplied = len >= 3f && gap <= closeTol
+            if (closureApplied && gap > 0.05f) {
                 val cvx = last.first - first.first
                 val cvy = last.second - first.second
                 val n = raw.size
@@ -420,14 +450,17 @@ class PdrEngine(context: Context) : SensorEventListener {
                     val t = i.toFloat() / (n - 1)
                     pts.add(Pair(raw[i].first - cvx * t, raw[i].second - cvy * t))
                 }
-                closureApplied = true
             }
 
-            val canOutline = closureApplied || len >= 15f
+            val canOutline = (closureApplied && steps >= 12) || len >= 15f
             if (!canOutline) {
                 wallPoly = null
-                outlineReason = "КОНТУР: ВЕРНИСЬ В СТАРТ ИЛИ ПРОЙДИ >=15 М · НЕВЯЗКА " +
-                        String.format(java.util.Locale.US, "%.1f", gap) + " М"
+                outlineReason = if (closureApplied && steps < 12) {
+                    "КОНТУР: НУЖНО >=12 ШАГОВ · СЕЙЧАС " + steps
+                } else {
+                    "КОНТУР: ВЕРНИСЬ В СТАРТ ИЛИ ПРОЙДИ >=15 М · НЕВЯЗКА " +
+                            String.format(java.util.Locale.US, "%.1f", gap) + " М"
+                }
             }
 
             val corners = ArrayList<Int>()
@@ -541,7 +574,8 @@ class PdrEngine(context: Context) : SensorEventListener {
 
     private fun fitLines(pts: List<Pair<Float, Float>>): List<MagLine> {
         val res = ArrayList<MagLine>()
-        val pool = ArrayList(pts)
+        val pool = dedupePts(pts)
+        if (pool.size < 3) return res
         val rnd = java.util.Random(7)
         repeat(3) {
             if (pool.size < 3) return@repeat
