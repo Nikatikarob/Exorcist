@@ -8,7 +8,6 @@ import android.hardware.SensorManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
-import android.os.Build
 import android.util.Log
 import kotlin.math.abs
 import kotlin.math.cos
@@ -75,9 +74,7 @@ private class TestFft(private val n: Int) {
     }
 
     fun inverse(re: DoubleArray, im: DoubleArray) {
-        for (i in 0 until n) {
-            im[i] = -im[i]
-        }
+        for (i in 0 until n) im[i] = -im[i]
         forward(re, im)
         for (i in 0 until n) {
             re[i] = re[i] / n
@@ -100,102 +97,90 @@ object ProbeTests {
         return if (n % 2 == 1) c[n / 2] else 0.5 * (c[n / 2 - 1] + c[n / 2])
     }
 
-    // ---------- ТЕСТ 1: СТЕРЕО ----------
+    private fun openMono(): AudioRecord? {
+        val minBuf = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        if (minBuf <= 0) return null
+        val r = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, SR,
+            AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, max(minBuf, 16384))
+        if (r.state != AudioRecord.STATE_INITIALIZED) { r.release(); return null }
+        return r
+    }
+
+    // ---------- ТЕСТ 1: МИКРОФОНЫ — КОПИИ ИЛИ РАЗНЫЕ ----------
 
     fun stereoTest(progress: (String) -> Unit): String {
         val sb = StringBuilder()
-        sb.appendLine("=== ТЕСТ 1: СТЕРЕО-ЗАХВАТ ===")
-        sb.appendLine("Протокол: во время каждого замера хлопни СЛЕВА, потом СПРАВА.")
-        sb.appendLine("Критерий настоящего стерео: задержка меняет знак/величину.")
+        sb.appendLine("=== ТЕСТ 1: РАЗНЫЕ ЛИ МИКРОФОНЫ ===")
+        sb.appendLine("Фаза A: три пальцем НИЖНИЙ микрофон (у разъёма зарядки).")
+        sb.appendLine("Фаза B: три пальцем ВЕРХНИЙ микрофон (у разговорного динамика).")
+        sb.appendLine("Критерий: соотношение L/R меняется между фазами = разные микрофоны.")
         sb.appendLine()
 
-        val sources = ArrayList<Pair<Int, String>>()
-        sources.add(Pair(MediaRecorder.AudioSource.CAMCORDER, "CAMCORDER"))
-        sources.add(Pair(MediaRecorder.AudioSource.MIC, "MIC"))
-        sources.add(Pair(MediaRecorder.AudioSource.VOICE_RECOGNITION, "VOICE_RECOGNITION"))
-        if (Build.VERSION.SDK_INT >= 24) {
-            sources.add(Pair(MediaRecorder.AudioSource.UNPROCESSED, "UNPROCESSED"))
-        }
+        val minBuf = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT)
+        if (minBuf <= 0) return sb.toString() + "Стерео не поддерживается вовсе.\n"
 
-        val frames = 4096
-        val fft = TestFft(frames)
-        val win = DoubleArray(frames)
-        for (i in 0 until frames) win[i] = 0.5 - 0.5 * cos(2.0 * Math.PI * i / (frames - 1))
-
-        for ((src, name) in sources) {
-            progress("СТЕРЕО: $name · хлопни слева, потом справа")
-            val minBuf = try {
-                AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT)
-            } catch (e: Exception) { -1 }
-            if (minBuf <= 0) {
-                sb.appendLine("$name: стерео НЕ поддерживается (minBuf=$minBuf)")
-                sb.appendLine()
-                continue
+        var rec: AudioRecord? = null
+        try {
+            val cand = AudioRecord(MediaRecorder.AudioSource.CAMCORDER, SR,
+                AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT, max(minBuf, 16384))
+            if (cand.state != AudioRecord.STATE_INITIALIZED) {
+                cand.release()
+                return sb.toString() + "CAMCORDER стерео не открылся.\n"
             }
-            var rec: AudioRecord? = null
-            try {
-                val candidate = AudioRecord(src, SR, AudioFormat.CHANNEL_IN_STEREO,
-                    AudioFormat.ENCODING_PCM_16BIT, max(minBuf, 16384))
-                if (candidate.state != AudioRecord.STATE_INITIALIZED) {
-                    sb.appendLine("$name: AudioRecord не инициализировался в стерео")
-                    candidate.release()
-                    sb.appendLine()
-                    continue
-                }
-                rec = candidate
-                candidate.startRecording()
+            rec = cand
+            cand.startRecording()
 
-                val buf = ShortArray(frames * 2)
-                var identical = 0
-                var total = 0
-                var sumL = 0.0
-                var sumR = 0.0
-                var lagMin = 999
-                var lagMax = -999
-                var bestCorr = 0.0
-                var bestLag = 0
-                var windowsDone = 0
+            val frames = 4096
+            val fft = TestFft(frames)
+            val win = DoubleArray(frames)
+            for (i in 0 until frames) win[i] = 0.5 - 0.5 * cos(2.0 * Math.PI * i / (frames - 1))
+            val buf = ShortArray(frames * 2)
 
-                val windows = 55
+            val phaseRmsL = DoubleArray(2)
+            val phaseRmsR = DoubleArray(2)
+            val phaseN = IntArray(2)
+            val phaseLag = DoubleArray(2)
+            val phaseLagN = IntArray(2)
+            val phaseCoh = DoubleArray(2)
+
+            for (phase in 0..1) {
+                progress(if (phase == 0) "ФАЗА A: три НИЖНИЙ микрофон" else "ФАЗА B: три ВЕРХНИЙ микрофон")
+                val windows = 47
                 for (w in 0 until windows) {
                     var got = 0
                     while (got < buf.size) {
-                        val r = candidate.read(buf, got, buf.size - got)
+                        val r = cand.read(buf, got, buf.size - got)
                         if (r <= 0) break
                         got += r
                     }
                     if (got < buf.size) break
-                    windowsDone++
 
                     val reL = DoubleArray(frames)
                     val imL = DoubleArray(frames)
                     val reR = DoubleArray(frames)
                     val imR = DoubleArray(frames)
+                    var sl = 0.0
+                    var sr2 = 0.0
                     for (i in 0 until frames) {
-                        val l = buf[2 * i].toInt()
-                        val r = buf[2 * i + 1].toInt()
-                        if (l == r) identical++
-                        total++
-                        val ld = l.toDouble() / 32768.0
-                        val rd = r.toDouble() / 32768.0
-                        sumL += ld * ld
-                        sumR += rd * rd
+                        val ld = buf[2 * i].toDouble() / 32768.0
+                        val rd = buf[2 * i + 1].toDouble() / 32768.0
+                        sl += ld * ld
+                        sr2 += rd * rd
                         reL[i] = ld * win[i]
                         reR[i] = rd * win[i]
                     }
+                    phaseRmsL[phase] += sl
+                    phaseRmsR[phase] += sr2
+                    phaseN[phase] += frames
+
                     fft.forward(reL, imL)
                     fft.forward(reR, imR)
                     for (i in 0 until frames) {
                         val cr = reL[i] * reR[i] + imL[i] * imR[i]
                         val ci = imL[i] * reR[i] - reL[i] * imR[i]
                         val m = hypot(cr, ci)
-                        if (m > 1e-12) {
-                            reL[i] = cr / m
-                            imL[i] = ci / m
-                        } else {
-                            reL[i] = 0.0
-                            imL[i] = 0.0
-                        }
+                        if (m > 1e-12) { reL[i] = cr / m; imL[i] = ci / m }
+                        else { reL[i] = 0.0; imL[i] = 0.0 }
                     }
                     fft.inverse(reL, imL)
                     var bl = 0
@@ -204,115 +189,112 @@ object ProbeTests {
                         val idx = if (k >= 0) k else frames + k
                         if (reL[idx] > bv) { bv = reL[idx]; bl = k }
                     }
-                    if (bv > bestCorr) { bestCorr = bv; bestLag = bl }
-                    if (bv > 0.15) {
-                        lagMin = min(lagMin, bl)
-                        lagMax = max(lagMax, bl)
+                    if (bv > 0.2) {
+                        val i0 = if (bl >= 0) bl else frames + bl
+                        val im1 = if (i0 - 1 >= 0) i0 - 1 else frames - 1
+                        val ip1 = if (i0 + 1 < frames) i0 + 1 else 0
+                        val a = reL[im1]; val b = reL[i0]; val c = reL[ip1]
+                        val den = a - 2 * b + c
+                        val frac = if (abs(den) > 1e-12) 0.5 * (a - c) / den else 0.0
+                        phaseLag[phase] += bl + frac
+                        phaseLagN[phase]++
+                        phaseCoh[phase] += bv
                     }
                 }
-
-                val rmsL = 20 * log10(max(Math.sqrt(sumL / max(1, total)), 1e-9))
-                val rmsR = 20 * log10(max(Math.sqrt(sumR / max(1, total)), 1e-9))
-                val idPct = 100.0 * identical / max(1, total)
-                val spread = if (lagMax >= lagMin) lagMax - lagMin else 0
-
-                sb.appendLine("$name: окон $windowsDone · RMS L ${String.format(java.util.Locale.US, "%.1f", rmsL)} dB, R ${String.format(java.util.Locale.US, "%.1f", rmsR)} dB")
-                sb.appendLine("   идентичных отсчётов ${String.format(java.util.Locale.US, "%.1f", idPct)}% · GCC-PHAT пик ${String.format(java.util.Locale.US, "%.2f", bestCorr)} на лаге $bestLag")
-                if (lagMax >= lagMin) {
-                    sb.appendLine("   диапазон лагов $lagMin..$lagMax · разброс $spread отсчётов")
-                } else {
-                    sb.appendLine("   значимых пиков не было")
-                }
-                val verdict = when {
-                    idPct > 98.0 -> "ФЕЙК: каналы идентичны (копия)"
-                    spread >= 3 -> "НАСТОЯЩЕЕ: задержка меняется, пеленг возможен"
-                    bestCorr > 0.30 -> "ЕСТЬ корреляция, но лаг стоит · повтори хлопки с разных сторон"
-                    else -> "НЕОПРЕДЕЛЁННО: слабый сигнал или вендорская обработка"
-                }
-                sb.appendLine("   ВЕРДИКТ: $verdict")
-            } catch (e: Exception) {
-                sb.appendLine("$name: ошибка ${e.message}")
-                Log.e(TAG, "stereo $name", e)
-            } finally {
-                try { rec?.stop() } catch (e: Exception) {}
-                try { rec?.release() } catch (e: Exception) {}
             }
+
+            for (phase in 0..1) {
+                val n = max(1, phaseN[phase])
+                val rl = 20 * log10(max(Math.sqrt(phaseRmsL[phase] / n), 1e-9))
+                val rr = 20 * log10(max(Math.sqrt(phaseRmsR[phase] / n), 1e-9))
+                val lag = if (phaseLagN[phase] > 0) phaseLag[phase] / phaseLagN[phase] else 0.0
+                val coh = if (phaseLagN[phase] > 0) phaseCoh[phase] / phaseLagN[phase] else 0.0
+                sb.appendLine((if (phase == 0) "A НИЖНИЙ" else "B ВЕРХНИЙ") +
+                        ": RMS L ${String.format(java.util.Locale.US, "%.1f", rl)} dB · R ${String.format(java.util.Locale.US, "%.1f", rr)} dB" +
+                        " · L−R ${String.format(java.util.Locale.US, "%+.1f", rl - rr)} dB")
+                sb.appendLine("   субдискретный лаг ${String.format(java.util.Locale.US, "%.2f", lag)} отсч · когерентность ${String.format(java.util.Locale.US, "%.2f", coh)} · окон ${phaseLagN[phase]}")
+            }
+            val nA = max(1, phaseN[0]); val nB = max(1, phaseN[1])
+            val ratioA = 20 * log10(max(Math.sqrt(phaseRmsL[0] / nA), 1e-9)) - 20 * log10(max(Math.sqrt(phaseRmsR[0] / nA), 1e-9))
+            val ratioB = 20 * log10(max(Math.sqrt(phaseRmsL[1] / nB), 1e-9)) - 20 * log10(max(Math.sqrt(phaseRmsR[1] / nB), 1e-9))
+            val delta = abs(ratioA - ratioB)
             sb.appendLine()
-        }
-        sb.appendLine("Справка: 1 отсчёт @48k = 0.71 см разности хода. База ~15 см = ±21 отсчёт.")
-        return sb.toString()
-    }
-
-    // ---------- ТЕСТ 2: ARCORE ----------
-
-    fun arcoreProbe(context: Context): String {
-        val sb = StringBuilder()
-        sb.appendLine("=== ТЕСТ 2: ARCORE ===")
-        val pm = context.packageManager
-        try {
-            val pi = pm.getPackageInfo("com.google.ar.core", 0)
-            sb.appendLine("Рантайм Google Play Services for AR: УСТАНОВЛЕН, версия ${pi.versionName}")
+            sb.appendLine("Смена соотношения L−R между фазами: ${String.format(java.util.Locale.US, "%.1f", delta)} dB")
+            sb.appendLine("ВЕРДИКТ: " + when {
+                delta > 3.0 -> "РАЗНЫЕ МИКРОФОНЫ · пеленг по уровню (ILD) возможен"
+                delta > 1.5 -> "СЛАБОЕ различие · нужен повтор с более сильным трением"
+                else -> "КОПИИ ОДНОГО МИКРОФОНА · пеленг невозможен, канал закрыт"
+            })
         } catch (e: Exception) {
-            sb.appendLine("Рантайм Google Play Services for AR: НЕ УСТАНОВЛЕН")
-        }
-        try {
-            pm.getPackageInfo("com.android.vending", 0)
-            sb.appendLine("Google Play Store: есть")
-        } catch (e: Exception) {
-            sb.appendLine("Google Play Store: нет")
-        }
-        sb.appendLine("Feature android.hardware.camera.ar: " +
-                (if (pm.hasSystemFeature("android.hardware.camera.ar")) "ЗАЯВЛЕНА" else "не заявлена"))
-        sb.appendLine("Feature android.hardware.camera.level.full: " +
-                (if (pm.hasSystemFeature("android.hardware.camera.level.full")) "есть" else "нет"))
-        sb.appendLine()
-        sb.appendLine("ОГРАНИЧЕНИЕ ТЕСТА: без зависимости com.google.ar:core нельзя вызвать")
-        sb.appendLine("ArCoreApk.checkAvailability() — именно она говорит SUPPORTED/UNSUPPORTED.")
-        sb.appendLine("Если рантайм установлен — следующим шагом добавляем зависимость и проверяем по-настоящему.")
-        return sb.toString()
-    }
-
-    // ---------- ТЕСТ 3: НИЗЫ И МОДЫ ----------
-
-    fun lowFreqTest(progress: (String) -> Unit): String {
-        val sb = StringBuilder()
-        sb.appendLine("=== ТЕСТ 3: НЧ-ПОЛ И МОДЫ КОМНАТЫ ===")
-        sb.appendLine("Протокол: положи телефон на стол/пол и СТУКНИ кулаком по столу 4 раза.")
-        sb.appendLine("Стук вводит вибрацию в конструкцию и возбуждает пол-потолок-моду.")
-        sb.appendLine()
-        progress("НИЗЫ: положи телефон на стол и стукни 4 раза")
-
-        val n = 65536
-        val need = n + 3 * (n / 2)
-        val total = SR * 7
-        val pcm = ShortArray(max(need, total))
-        var rec: AudioRecord? = null
-        try {
-            val minBuf = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            val candidate = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, SR,
-                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, max(minBuf, 16384))
-            if (candidate.state != AudioRecord.STATE_INITIALIZED) {
-                candidate.release()
-                return sb.toString() + "AudioRecord не инициализировался\n"
-            }
-            rec = candidate
-            candidate.startRecording()
-            var got = 0
-            while (got < pcm.size) {
-                val r = candidate.read(pcm, got, pcm.size - got)
-                if (r <= 0) break
-                got += r
-            }
-            if (got < need) {
-                return sb.toString() + "Захвачено мало отсчётов: $got из $need\n"
-            }
-        } catch (e: Exception) {
-            return sb.toString() + "Ошибка захвата: ${e.message}\n"
+            sb.appendLine("Ошибка: ${e.message}")
+            Log.e(TAG, "rub", e)
         } finally {
             try { rec?.stop() } catch (e: Exception) {}
             try { rec?.release() } catch (e: Exception) {}
         }
+        return sb.toString()
+    }
 
+    // ---------- ТЕСТ 2: ARCORE НАСТОЯЩИЙ ----------
+
+    fun arcoreProbe(context: Context): String {
+        val sb = StringBuilder()
+        sb.appendLine("=== ТЕСТ 2: ARCORE · checkAvailability ===")
+        try {
+            val apk = com.google.ar.core.ArCoreApk.getInstance()
+            val avail = apk.checkAvailability(context)
+            sb.appendLine("Результат: $avail")
+            sb.appendLine("ВЕРДИКТ: " + when (avail.toString()) {
+                "SUPPORTED_INSTALLED" -> "ПОДДЕРЖАНО И УСТАНОВЛЕНО · можно строить VIO-геометрию"
+                "SUPPORTED_NOT_INSTALLED" -> "ПОДДЕРЖАНО, рантайм ставится из Play Store"
+                "SUPPORTED_APK_TOO_OLD" -> "ПОДДЕРЖАНО, нужно обновить рантайм"
+                "UNSUPPORTED_DEVICE_NOT_CAPABLE" -> "НЕ ПОДДЕРЖАНО · камера-геометрия закрыта"
+                "UNKNOWN_CHECKING" -> "ещё проверяется · НАЖМИ КНОПКУ ЕЩЁ РАЗ через 3 секунды"
+                else -> "не определено: $avail"
+            })
+        } catch (e: Throwable) {
+            sb.appendLine("Вызов ARCore не удался: ${e.javaClass.simpleName}: ${e.message}")
+            sb.appendLine("ВЕРДИКТ: библиотека не загрузилась · камера-геометрия под вопросом")
+        }
+        try {
+            val pi = context.packageManager.getPackageInfo("com.google.ar.core", 0)
+            sb.appendLine("Рантайм установлен, версия ${pi.versionName}")
+        } catch (e: Exception) {
+            sb.appendLine("Рантайм не установлен")
+        }
+        return sb.toString()
+    }
+
+    // ---------- ТЕСТ 3: МОДЫ, УСИЛЕННЫЙ ----------
+
+    fun lowFreqTest(progress: (String) -> Unit): String {
+        val sb = StringBuilder()
+        sb.appendLine("=== ТЕСТ 3: МОДЫ КОМНАТЫ · УСИЛЕННЫЙ ===")
+        sb.appendLine("Протокол: телефон на стол, СТУКАЙ кулаком по столешнице ровно 8 раз")
+        sb.appendLine("за 10 секунд, равномерно. Стук возбуждает конструкции и моды.")
+        sb.appendLine()
+        progress("МОДЫ: телефон на стол, 8 стуков за 10 секунд")
+
+        val seconds = 10
+        val pcm = ShortArray(SR * seconds)
+        val rec = openMono() ?: return sb.toString() + "AudioRecord не открылся\n"
+        try {
+            rec.startRecording()
+            var got = 0
+            while (got < pcm.size) {
+                val r = rec.read(pcm, got, pcm.size - got)
+                if (r <= 0) break
+                got += r
+            }
+            if (got < 200000) return sb.toString() + "Мало отсчётов: $got\n"
+        } catch (e: Exception) {
+            return sb.toString() + "Ошибка захвата: ${e.message}\n"
+        } finally {
+            try { rec.stop() } catch (e: Exception) {}
+            try { rec.release() } catch (e: Exception) {}
+        }
+
+        val n = 65536
         val half = n / 2
         val fft = TestFft(n)
         val win = DoubleArray(n)
@@ -322,7 +304,7 @@ object ProbeTests {
         val im = DoubleArray(n)
         var framesDone = 0
         var off = 0
-        while (off + n <= pcm.size && framesDone < 4) {
+        while (off + n <= pcm.size && framesDone < 12) {
             for (i in 0 until n) {
                 re[i] = pcm[off + i].toDouble() / 32768.0 * win[i]
                 im[i] = 0.0
@@ -333,176 +315,129 @@ object ProbeTests {
                 acc[i] += m * m
             }
             framesDone++
-            off += n / 2
+            off += 16384
         }
         val binHz = SR.toDouble() / n
         val db = DoubleArray(half)
-        for (i in 0 until half) {
-            val p = Math.sqrt(acc[i] / max(1, framesDone))
-            db[i] = 20 * log10(max(p, 1e-9))
-        }
+        for (i in 0 until half) db[i] = 20 * log10(max(Math.sqrt(acc[i] / max(1, framesDone)), 1e-9))
 
-        sb.appendLine("FFT $n · бин ${String.format(java.util.Locale.US, "%.2f", binHz)} Гц · усреднено кадров $framesDone")
-        val bands = arrayOf(20, 40, 60, 80, 120, 200, 300)
-        sb.appendLine("Медианы полос, dBFS:")
-        for (i in 0 until bands.size - 1) {
-            val f0 = (bands[i] / binHz).toInt()
-            val f1 = min(half, (bands[i + 1] / binHz).toInt())
-            val v = median(db, f0, f1)
-            sb.appendLine("   ${bands[i]}–${bands[i + 1]} Гц : ${String.format(java.util.Locale.US, "%.1f", v)}")
-        }
-        val lf = median(db, (20 / binHz).toInt(), (60 / binHz).toInt())
-        sb.appendLine("ВЕРДИКТ ПО НИЗАМ: " +
-                (if (lf > -130.0) "НИЗЫ ЖИВЫЕ (пол выше −130 dBFS)" else "НИЗЫ МЁРТВЫЕ · модальный анализ бессмысленен"))
+        sb.appendLine("FFT $n · бин ${String.format(java.util.Locale.US, "%.2f", binHz)} Гц · кадров $framesDone")
 
-        val from = max(2, (25 / binHz).toInt())
-        val to = min(half - 2, (300 / binHz).toInt())
         val prom = DoubleArray(half)
+        val from = max(2, (30 / binHz).toInt())
+        val to = min(half - 2, (600 / binHz).toInt())
         for (i in from..to) {
-            val lo = max(0, i - 25)
-            val hi = min(half, i + 25)
-            val local = median(db, lo, hi)
-            prom[i] = db[i] - local
-        }
-        val peaks = ArrayList<Pair<Int, Double>>()
-        for (i in (from + 1) until to) {
-            if (db[i] > db[i - 1] && db[i] >= db[i + 1] && prom[i] > 6.0) {
-                peaks.add(Pair(i, prom[i]))
-            }
-        }
-        peaks.sortByDescending { it.second }
-        sb.appendLine()
-        sb.appendLine("Пиков с превышением >6 dB: ${peaks.size}")
-        for (k in 0 until min(10, peaks.size)) {
-            val f = peaks[k].first * binHz
-            sb.appendLine("   ${String.format(java.util.Locale.US, "%.1f", f)} Гц · +${String.format(java.util.Locale.US, "%.1f", peaks[k].second)} dB · L=${String.format(java.util.Locale.US, "%.2f", 343.0 / (2 * f))} м")
+            prom[i] = db[i] - median(db, max(0, i - 25), min(half, i + 25))
         }
 
         fun promAt(f: Double): Double {
-            if (f < 25 || f > 300) return 0.0
+            if (f < 30 || f > 600) return 0.0
             val c = (f / binHz).toInt()
-            val r = max(1, (2.0 / binHz).toInt())
+            val r = max(1, (1.5 / binHz).toInt())
             var best = 0.0
             for (i in max(0, c - r)..min(half - 1, c + r)) if (prom[i] > best) best = prom[i]
             return best
         }
 
         val ladders = ArrayList<Triple<Double, Double, Int>>()
-        var f0 = 25.0
+        var f0 = 35.0
         while (f0 <= 160.0) {
             val p1 = promAt(f0)
-            val p2 = promAt(2 * f0)
-            val p3 = promAt(3 * f0)
-            var harm = 0
-            if (p1 > 4) harm++
-            if (p2 > 4) harm++
-            if (p3 > 4) harm++
-            if (harm >= 2) ladders.add(Triple(f0, p1 + p2 + p3, harm))
-            f0 += 0.5
+            if (p1 > 4.0) {
+                var harm = 1
+                var score = p1
+                for (k in 2..4) {
+                    val p = promAt(f0 * k)
+                    if (p > 4.0) { harm++; score += p }
+                }
+                if (harm >= 3) ladders.add(Triple(f0, score, harm))
+            }
+            f0 += 0.25
         }
         ladders.sortByDescending { it.second }
         val picked = ArrayList<Triple<Double, Double, Int>>()
         for (l in ladders) {
             var dup = false
-            for (p in picked) if (abs(p.first - l.first) < 3.0) { dup = true; break }
+            for (p in picked) if (abs(p.first - l.first) < 2.5) { dup = true; break }
             if (!dup) picked.add(l)
-            if (picked.size >= 5) break
+            if (picked.size >= 6) break
         }
         sb.appendLine()
-        sb.appendLine("Гармонических лестниц (f, 2f, 3f): ${picked.size}")
+        sb.appendLine("Лестниц с 3+ гармониками: ${picked.size}")
         for (p in picked) {
-            sb.appendLine("   f0 ${String.format(java.util.Locale.US, "%.1f", p.first)} Гц · счёт ${String.format(java.util.Locale.US, "%.1f", p.second)} · гармоник ${p.third} · размер ${String.format(java.util.Locale.US, "%.2f", 343.0 / (2 * p.first))} м")
+            sb.appendLine("   f0 ${String.format(java.util.Locale.US, "%.2f", p.first)} Гц · гармоник ${p.third} · счёт ${String.format(java.util.Locale.US, "%.1f", p.second)} · РАЗМЕР ${String.format(java.util.Locale.US, "%.2f", 343.0 / (2 * p.first))} м")
         }
-        sb.appendLine("Ожидаемо для комнаты 4×3×2.7: 42.9 / 57.2 / 63.5 Гц и их гармоники.")
+        sb.appendLine()
+        sb.appendLine("Проверка гипотез (размер → ожидаемая f0 и её превышение):")
+        val hyp = doubleArrayOf(2.50, 2.70, 3.00, 3.41, 3.61, 4.00, 5.36, 5.90)
+        for (l in hyp) {
+            val f = 343.0 / (2 * l)
+            sb.appendLine("   ${String.format(java.util.Locale.US, "%.2f", l)} м → ${String.format(java.util.Locale.US, "%.1f", f)} Гц · +${String.format(java.util.Locale.US, "%.1f", promAt(f))} dB")
+        }
+        sb.appendLine()
+        sb.appendLine("Прошлый прогон дал 47.5 Гц → 3.61 м (3 гармоники). Ищем подтверждение и высоту.")
         return sb.toString()
     }
 
-    // ---------- ТЕСТ 4: SAR И VENDOR ----------
+    // ---------- ТЕСТ 4: SAR — СТЕНА ИЛИ ТЕЛО ----------
 
     fun vendorTest(context: Context, progress: (String) -> Unit): String {
         val sb = StringBuilder()
-        sb.appendLine("=== ТЕСТ 4: SAR-БАМПЕР И VENDOR-ДАТЧИКИ ===")
-        sb.appendLine("Протокол: 5 раз поднеси телефон вплотную к стене/мебели и отведи.")
-        sb.appendLine("Потом положи на стол и подними. Смотри переходы SAR values[1].")
+        sb.appendLine("=== ТЕСТ 4: SAR · СТЕНА ИЛИ ТЕЛО ===")
+        sb.appendLine("Фаза A: держи телефон ЗА ВЕРХНЮЮ часть, нижней гранью коснись стены 3 раза.")
+        sb.appendLine("Фаза B: телефон неподвижен, поднеси ЛАДОНЬ к нижней грани 3 раза.")
         sb.appendLine()
-        progress("SAR: поднеси к стене и отведи 5 раз, потом положи/подними")
 
         val sm = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
-        val keys = listOf("sar", "putdown", "raiseup", "smartprox", "vivo_activity",
-            "amd", "vivomotion", "und_virprox", "imu_virprox", "thresh_rv")
-        val targets = ArrayList<Sensor>()
+        var sar: Sensor? = null
         for (s in sm.getSensorList(Sensor.TYPE_ALL)) {
-            val st = s.stringType.lowercase()
-            for (k in keys) if (st.contains(k)) { targets.add(s); break }
+            if (s.stringType.lowercase().contains("sar")) { sar = s; break }
         }
+        if (sar == null) return sb.toString() + "SAR-датчик не найден.\n"
 
-        val counts = HashMap<String, Int>()
-        val transitions = HashMap<String, Int>()
-        val lastVal = HashMap<String, Float>()
-        val minV = HashMap<String, Float>()
-        val maxV = HashMap<String, Float>()
-        val lastSeen = HashMap<String, String>()
-        val registered = HashMap<String, Boolean>()
+        val counts = IntArray(2)
+        val lastV = FloatArray(1) { Float.NaN }
+        var phase = 0
+        val log = ArrayList<String>()
 
         val listener = object : SensorEventListener {
             override fun onSensorChanged(e: SensorEvent) {
-                val key = e.sensor.name
+                val v = if (e.values.size > 1) e.values[1] else e.values[0]
                 synchronized(counts) {
-                    counts[key] = (counts[key] ?: 0) + 1
-                    val v = if (e.values.size > 1) e.values[1] else e.values[0]
-                    val prev = lastVal[key]
-                    if (prev != null && abs(prev - v) > 0.001f) {
-                        transitions[key] = (transitions[key] ?: 0) + 1
+                    if (!lastV[0].isNaN() && abs(lastV[0] - v) > 0.001f) {
+                        counts[phase]++
+                        log.add("фаза ${if (phase == 0) "A" else "B"}: ${lastV[0]} → $v")
                     }
-                    lastVal[key] = v
-                    val mn = minV[key]
-                    val mx = maxV[key]
-                    minV[key] = if (mn == null) v else min(mn, v)
-                    maxV[key] = if (mx == null) v else max(mx, v)
-                    lastSeen[key] = e.values.take(3).joinToString("/") {
-                        String.format(java.util.Locale.US, "%.2f", it)
-                    }
+                    lastV[0] = v
                 }
             }
             override fun onAccuracyChanged(s: Sensor?, a: Int) {}
         }
 
-        for (s in targets) {
-            val ok = try {
-                sm.registerListener(listener, s, SensorManager.SENSOR_DELAY_FASTEST)
-            } catch (e: Exception) { false }
-            registered[s.name] = ok
-        }
+        val ok = try {
+            sm.registerListener(listener, sar, SensorManager.SENSOR_DELAY_FASTEST)
+        } catch (e: Exception) { false }
+        if (!ok) return sb.toString() + "SAR: отказ регистрации.\n"
 
-        Thread.sleep(14000)
+        progress("ФАЗА A: коснись СТЕНЫ нижней гранью 3 раза, держи за верх")
+        Thread.sleep(9000)
+        synchronized(counts) { phase = 1 }
+        progress("ФАЗА B: телефон неподвижен, ЛАДОНЬ к нижней грани 3 раза")
+        Thread.sleep(9000)
         try { sm.unregisterListener(listener) } catch (e: Exception) {}
 
         synchronized(counts) {
-            for (s in targets) {
-                val ok = registered[s.name] ?: false
-                val c = counts[s.name] ?: 0
-                val t = transitions[s.name] ?: 0
-                sb.append("${s.name} [${s.stringType}] type=${s.type}")
-                if (!ok) {
-                    sb.appendLine(" · ОТКАЗ РЕГИСТРАЦИИ")
-                    continue
-                }
-                if (c == 0) {
-                    sb.appendLine(" · зарегистрирован, НЕТ СОБЫТИЙ")
-                    continue
-                }
-                sb.appendLine(" · событий $c · переходов $t")
-                sb.appendLine("   значения ${lastSeen[s.name]} · мин ${String.format(java.util.Locale.US, "%.2f", minV[s.name] ?: 0f)} · макс ${String.format(java.util.Locale.US, "%.2f", maxV[s.name] ?: 0f)}")
-            }
+            sb.appendLine("Переходов в фазе A (стена): ${counts[0]}")
+            sb.appendLine("Переходов в фазе B (ладонь): ${counts[1]}")
+            for (l in log) sb.appendLine("   $l")
+            sb.appendLine()
+            sb.appendLine("ВЕРДИКТ: " + when {
+                counts[0] >= 3 && counts[0] >= counts[1] -> "РЕАГИРУЕТ НА СТЕНУ · годится как контактный якорь без наклеек"
+                counts[0] >= 3 -> "реагирует на всё · якорь возможен, но нужна проверка от руки"
+                counts[1] >= 3 -> "ТОЛЬКО ТЕЛО · как якорь стены не годится"
+                else -> "не реагирует · канал закрыт"
+            })
         }
-        var sarTrans = 0
-        for (e in transitions.entries) {
-            if (e.key.contains("sar", true)) sarTrans += e.value
-        }
-        sb.appendLine()
-        sb.appendLine("ВЕРДИКТ ПО БАМПЕРУ: " +
-                (if (sarTrans >= 3) "SAR ПЕРЕКЛЮЧАЕТСЯ ($sarTrans переходов) · годится как контактный якорь"
-                else "SAR не реагирует ($sarTrans переходов) · как бампер не годится"))
         return sb.toString()
     }
 }
