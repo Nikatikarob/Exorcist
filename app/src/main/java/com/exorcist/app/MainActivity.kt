@@ -2,13 +2,12 @@ package com.exorcist.app
 
 import android.content.Intent
 import android.os.Bundle
-import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import com.exorcist.app.databinding.ActivityMainBinding
 import com.exorcist.app.ui.EMFGuideActivity
 import com.exorcist.app.ui.ProbeActivity
+import com.exorcist.app.ui.ProbeTestsActivity
 import com.exorcist.app.ui.RoomMapActivity
-import com.exorcist.app.ui.SonarActivity
 
 class MainActivity : AppCompatActivity() {
 
@@ -29,9 +28,9 @@ class MainActivity : AppCompatActivity() {
             startActivity(Intent(this, ProbeActivity::class.java))
         }
 
-        binding.btnMap.text = "ЭХО-СОНАР"
+        binding.btnMap.text = "ЧЕТЫРЕ ТЕСТА"
         binding.btnMap.setOnClickListener {
-            startActivity(Intent(this, SonarActivity::class.java))
+            startActivity(Intent(this, ProbeTestsActivity::class.java))
         }
 
         binding.btnEMF.setOnClickListener {
