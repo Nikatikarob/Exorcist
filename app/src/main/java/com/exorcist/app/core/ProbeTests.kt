@@ -18,7 +18,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 
-private class Fft(private val n: Int) {
+private class TestFft(private val n: Int) {
     private val cosT = DoubleArray(n / 2)
     private val sinT = DoubleArray(n / 2)
     private val rev = IntArray(n)
@@ -75,10 +75,12 @@ private class Fft(private val n: Int) {
     }
 
     fun inverse(re: DoubleArray, im: DoubleArray) {
-        for (i in 0 until n) im[i] = -im[i]
+        for (i in 0 until n) {
+            im[i] = -im[i]
+        }
         forward(re, im)
         for (i in 0 until n) {
-            re[i] /= n
+            re[i] = re[i] / n
             im[i] = -im[i] / n
         }
     }
@@ -116,7 +118,7 @@ object ProbeTests {
         }
 
         val frames = 4096
-        val fft = Fft(frames)
+        val fft = TestFft(frames)
         val win = DoubleArray(frames)
         for (i in 0 until frames) win[i] = 0.5 - 0.5 * cos(2.0 * Math.PI * i / (frames - 1))
 
@@ -127,18 +129,21 @@ object ProbeTests {
             } catch (e: Exception) { -1 }
             if (minBuf <= 0) {
                 sb.appendLine("$name: стерео НЕ поддерживается (minBuf=$minBuf)")
+                sb.appendLine()
                 continue
             }
             var rec: AudioRecord? = null
             try {
-                rec = AudioRecord(src, SR, AudioFormat.CHANNEL_IN_STEREO,
+                val candidate = AudioRecord(src, SR, AudioFormat.CHANNEL_IN_STEREO,
                     AudioFormat.ENCODING_PCM_16BIT, max(minBuf, 16384))
-                if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                if (candidate.state != AudioRecord.STATE_INITIALIZED) {
                     sb.appendLine("$name: AudioRecord не инициализировался в стерео")
-                    rec.release()
+                    candidate.release()
+                    sb.appendLine()
                     continue
                 }
-                rec.startRecording()
+                rec = candidate
+                candidate.startRecording()
 
                 val buf = ShortArray(frames * 2)
                 var identical = 0
@@ -155,7 +160,7 @@ object ProbeTests {
                 for (w in 0 until windows) {
                     var got = 0
                     while (got < buf.size) {
-                        val r = rec.read(buf, got, buf.size - got)
+                        val r = candidate.read(buf, got, buf.size - got)
                         if (r <= 0) break
                         got += r
                     }
@@ -171,10 +176,12 @@ object ProbeTests {
                         val r = buf[2 * i + 1].toInt()
                         if (l == r) identical++
                         total++
-                        sumL += (l.toDouble() / 32768.0) * (l.toDouble() / 32768.0)
-                        sumR += (r.toDouble() / 32768.0) * (r.toDouble() / 32768.0)
-                        reL[i] = l.toDouble() / 32768.0 * win[i]
-                        reR[i] = r.toDouble() / 32768.0 * win[i]
+                        val ld = l.toDouble() / 32768.0
+                        val rd = r.toDouble() / 32768.0
+                        sumL += ld * ld
+                        sumR += rd * rd
+                        reL[i] = ld * win[i]
+                        reR[i] = rd * win[i]
                     }
                     fft.forward(reL, imL)
                     fft.forward(reR, imR)
@@ -220,7 +227,7 @@ object ProbeTests {
                     idPct > 98.0 -> "ФЕЙК: каналы идентичны (копия)"
                     spread >= 3 -> "НАСТОЯЩЕЕ: задержка меняется, пеленг возможен"
                     bestCorr > 0.30 -> "ЕСТЬ корреляция, но лаг стоит · повтори хлопки с разных сторон"
-                    else -> "НЕОПРЕДЕЛЁННО: слабый сигнал или обработка混"
+                    else -> "НЕОПРЕДЕЛЁННО: слабый сигнал или вендорская обработка"
                 }
                 sb.appendLine("   ВЕРДИКТ: $verdict")
             } catch (e: Exception) {
@@ -282,16 +289,17 @@ object ProbeTests {
         var rec: AudioRecord? = null
         try {
             val minBuf = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            rec = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, SR,
+            val candidate = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, SR,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, max(minBuf, 16384))
-            if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                rec.release()
+            if (candidate.state != AudioRecord.STATE_INITIALIZED) {
+                candidate.release()
                 return sb.toString() + "AudioRecord не инициализировался\n"
             }
-            rec.startRecording()
+            rec = candidate
+            candidate.startRecording()
             var got = 0
             while (got < pcm.size) {
-                val r = rec.read(pcm, got, pcm.size - got)
+                val r = candidate.read(pcm, got, pcm.size - got)
                 if (r <= 0) break
                 got += r
             }
@@ -306,7 +314,7 @@ object ProbeTests {
         }
 
         val half = n / 2
-        val fft = Fft(n)
+        val fft = TestFft(n)
         val win = DoubleArray(n)
         for (i in 0 until n) win[i] = 0.5 - 0.5 * cos(2.0 * Math.PI * i / (n - 1))
         val acc = DoubleArray(half)
@@ -344,9 +352,9 @@ object ProbeTests {
             sb.appendLine("   ${bands[i]}–${bands[i + 1]} Гц : ${String.format(java.util.Locale.US, "%.1f", v)}")
         }
         val lf = median(db, (20 / binHz).toInt(), (60 / binHz).toInt())
-        sb.appendLine("ВЕРДИКТ ПО НИЗАМ: " + if (lf > -130.0) "НИЗЫ ЖИВЫЕ (пол выше −130 dBFS)" else "НИЗЫ МЁРТВЫЕ · модальный анализ бессмысленен")
+        sb.appendLine("ВЕРДИКТ ПО НИЗАМ: " +
+                (if (lf > -130.0) "НИЗЫ ЖИВЫЕ (пол выше −130 dBFS)" else "НИЗЫ МЁРТВЫЕ · модальный анализ бессмысленен"))
 
-        // Пики и гармонические лестницы
         val from = max(2, (25 / binHz).toInt())
         val to = min(half - 2, (300 / binHz).toInt())
         val prom = DoubleArray(half)
@@ -487,9 +495,14 @@ object ProbeTests {
                 sb.appendLine("   значения ${lastSeen[s.name]} · мин ${String.format(java.util.Locale.US, "%.2f", minV[s.name] ?: 0f)} · макс ${String.format(java.util.Locale.US, "%.2f", maxV[s.name] ?: 0f)}")
             }
         }
-        val sarTrans = transitions.entries.filter { it.key.contains("sar", true) }.sumOf { it.value }
+        var sarTrans = 0
+        for (e in transitions.entries) {
+            if (e.key.contains("sar", true)) sarTrans += e.value
+        }
         sb.appendLine()
-        sb.appendLine("ВЕРДИКТ ПО БАМПЕРУ: " + if (sarTrans >= 3) "SAR ПЕРЕКЛЮЧАЕТСЯ ($sarTrans переходов) · годится как контактный якорь" else "SAR не реагирует ($sarTrans переходов) · как бампер не годится")
+        sb.appendLine("ВЕРДИКТ ПО БАМПЕРУ: " +
+                (if (sarTrans >= 3) "SAR ПЕРЕКЛЮЧАЕТСЯ ($sarTrans переходов) · годится как контактный якорь"
+                else "SAR не реагирует ($sarTrans переходов) · как бампер не годится"))
         return sb.toString()
     }
 }
