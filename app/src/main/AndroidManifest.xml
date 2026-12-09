@@ -113,6 +113,11 @@
             android:exported="false"
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:theme="@style/Theme.Exorcist" />
+         <activity
+            android:name=".ui.ProbeTestsActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:theme="@style/Theme.Exorcist" />
 
     </application>
 
